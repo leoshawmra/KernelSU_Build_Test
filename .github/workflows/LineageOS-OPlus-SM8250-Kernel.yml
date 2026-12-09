@@ -11,10 +11,10 @@ env:
 jobs:
   build:
     name: Build Kernel
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v4
 
     - name: Set swap to 10G
       uses: pierotofy/set-swap-space@master
@@ -28,12 +28,12 @@ jobs:
           git ccache automake flex lzop bison gperf build-essential \
           curl zlib1g-dev g++-multilib bzip2 libbz2-dev liblz4-tool \
           make squashfs-tools dpkg-dev libssl-dev python3 bc \
-          libc6-dev-i386 libncurses5-dev
+          libc6-dev-i386 libncurses-dev zip
         mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
 
     - name: Cache Clang toolchain
       id: cache-clang
-      uses: actions/cache@v5
+      uses: actions/cache@v4
       with:
         path: ${{ github.workspace }}/kernel_workspace/clang-aosp
         key: ${{ env.CLANG_VERSION }}
@@ -124,7 +124,7 @@ jobs:
         cd AnyKernel3 && zip -r9 ../AK3-OPlus-SM8250-KSUNext-lemonades.zip *
 
     - name: Upload Flashable AnyKernel3 Zip
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v4
       with:
         name: AK3-OPlus-SM8250-KSUNext-lemonades
         path: ${{ github.workspace }}/kernel_workspace/AK3-OPlus-SM8250-KSUNext-lemonades.zip
