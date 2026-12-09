@@ -76,20 +76,27 @@ jobs:
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
 
-        if [ -d KernelSU-Next ] && [ -f "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-          (
-            cd KernelSU-Next
-            patch -p1 --fuzz=3 --no-backup-if-mismatch \
-              < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
-              || true
-          )
+        # Reset any partially broken KernelSU-Next tree before applying clean compatibility patches
+        KSU_DIR=""
+        if [ -d "KernelSU-Next/kernel" ]; then
+          KSU_DIR="KernelSU-Next/kernel"
+        elif [ -d "KernelSU-Next" ]; then
+          KSU_DIR="KernelSU-Next"
+        elif [ -d "drivers/kernelsu" ]; then
+          KSU_DIR="drivers/kernelsu"
+        fi
+
+        if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
+          git -C "$KSU_DIR" reset --hard HEAD && git -C "$KSU_DIR" clean -fd
         fi
 
         find . -name "*.rej" -print
 
         python3 - << 'EOF'
+        import re
         from pathlib import Path
 
+        # 1. Fix file_wrapper.c on 4.19
         fw = Path("drivers/kernelsu/infra/file_wrapper.c")
         if fw.exists():
             src = fw.read_text()
@@ -103,17 +110,127 @@ jobs:
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
 
+        # 2. Fix alloc_vfsmnt(name, should_spoof, custom_mnt_id) calls in fs/namespace.c
+        ns = Path("fs/namespace.c")
+        if ns.exists():
+            ns_src = ns.read_text()
+            ns_src = re.sub(
+                r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*\)',
+                r'alloc_vfsmnt(\1, false, 0)',
+                ns_src,
+            )
+            ns.write_text(ns_src)
+
+        # 3. Clean up broken SUSFS hunks in drivers/kernelsu/selinux/selinux.c & rules.c
         sel = Path("drivers/kernelsu/selinux/selinux.c")
         if sel.exists():
             lines = sel.read_text().splitlines()
-            for idx, line in enumerate(lines):
-                if "susfs_is_sid_equal" in line and "{" in line:
-                    prefix = "\n".join(lines[:idx])
-                    depth = prefix.count("{") - prefix.count("}")
-                    if depth > 0:
-                        lines.insert(idx, "}" * depth)
-                        sel.write_text("\n".join(lines) + "\n")
-                    break
+            cleaned = []
+            for line in lines:
+                if any(tok in line for tok in [
+                    "susfs_is_sid_equal",
+                    "susfs_set_zygote_sid",
+                    "susfs_is_current_zygote_domain",
+                    "susfs_set_ksu_sid",
+                    "susfs_is_current_ksu_domain",
+                    "susfs_set_init_sid",
+                    "susfs_is_current_init_domain",
+                    "susfs_zygote_sid",
+                    "susfs_ksu_sid",
+                    "susfs_init_sid",
+                    "KERNEL_ZYGOTE_DOMAIN",
+                    "KERNEL_SU_DOMAIN",
+                    "KERNEL_INIT_DOMAIN",
+                    "ZYGOTE_CONTEXT",
+                    "ADBD_CONTEXT",
+                    "cached_zygote_sid",
+                ]):
+                    continue
+                cleaned.append(line)
+
+            # Balance braces if a prior hunk left an unclosed block
+            balance = 0
+            balanced = []
+            for line in cleaned:
+                balance += line.count("{") - line.count("}")
+                if balance < 0:
+                    balance = 0
+                    continue
+                balanced.append(line)
+            if balance > 0:
+                balanced.append("}" * balance)
+
+            stub_block = """
+        #ifndef KERNEL_ZYGOTE_DOMAIN
+        #define KERNEL_ZYGOTE_DOMAIN "u:r:zygote:s0"
+        #endif
+        #ifndef KERNEL_SU_DOMAIN
+        #define KERNEL_SU_DOMAIN "u:r:su:s0"
+        #endif
+        #ifndef KERNEL_INIT_DOMAIN
+        #define KERNEL_INIT_DOMAIN "u:r:init:s0"
+        #endif
+
+        static u32 susfs_zygote_sid;
+        static u32 susfs_ksu_sid;
+        static u32 susfs_init_sid;
+
+        static void susfs_set_sid(const char *secctx_name, u32 *out_sid)
+        {
+            int err;
+            u32 sid = 0;
+            if (!secctx_name || !out_sid)
+                return;
+            err = security_secctx_to_secid(secctx_name, strlen(secctx_name), &sid);
+            if (!err)
+                *out_sid = sid;
+        }
+
+        void susfs_set_zygote_sid(void)
+        {
+            susfs_set_sid(KERNEL_ZYGOTE_DOMAIN, &susfs_zygote_sid);
+        }
+
+        bool susfs_is_current_zygote_domain(void)
+        {
+            return unlikely(current_sid() == susfs_zygote_sid);
+        }
+
+        void susfs_set_ksu_sid(void)
+        {
+            susfs_set_sid(KERNEL_SU_DOMAIN, &susfs_ksu_sid);
+        }
+
+        bool susfs_is_current_ksu_domain(void)
+        {
+            return unlikely(current_sid() == susfs_ksu_sid);
+        }
+
+        void susfs_set_init_sid(void)
+        {
+            susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid);
+        }
+
+        bool susfs_is_current_init_domain(void)
+        {
+            return unlikely(current_sid() == susfs_init_sid);
+        }
+        """
+            balanced.append(stub_block.strip())
+            sel.write_text("\n".join(balanced) + "\n")
+
+        # 4. Ensure rules.c has declarations if it calls susfs_set_*_sid()
+        rules = Path("drivers/kernelsu/selinux/rules.c")
+        if rules.exists():
+            r_src = rules.read_text()
+            if "susfs_set_init_sid(" in r_src and "void susfs_set_init_sid(void);" not in r_src:
+                decls = (
+                    "void susfs_set_init_sid(void);\n"
+                    "void susfs_set_ksu_sid(void);\n"
+                    "void susfs_set_zygote_sid(void);\n"
+                )
+                r_src = decls + r_src
+                rules.write_text(r_src)
         EOF
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
