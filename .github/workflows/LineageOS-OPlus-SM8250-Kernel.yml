@@ -102,6 +102,18 @@ jobs:
             src = src.replace("fp->f_op->remap_file_range ? ksu_wrapper_remap_file_range : NULL", "NULL")
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
+
+        sel = Path("drivers/kernelsu/selinux/selinux.c")
+        if sel.exists():
+            lines = sel.read_text().splitlines()
+            for idx, line in enumerate(lines):
+                if "susfs_is_sid_equal" in line and "{" in line:
+                    prefix = "\n".join(lines[:idx])
+                    depth = prefix.count("{") - prefix.count("}")
+                    if depth > 0:
+                        lines.insert(idx, "}" * depth)
+                        sel.write_text("\n".join(lines) + "\n")
+                    break
         EOF
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
