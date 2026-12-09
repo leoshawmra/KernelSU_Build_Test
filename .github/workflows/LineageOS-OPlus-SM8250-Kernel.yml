@@ -61,8 +61,25 @@ jobs:
         cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
         curl -LSs \
-          "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
-          | bash -s next
+          "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
+          | bash -s legacy
+
+        python3 - << 'EOF'
+        from pathlib import Path
+
+        fw = Path("drivers/kernelsu/infra/file_wrapper.c")
+        if fw.exists():
+            src = fw.read_text()
+            if "REMAP_FILE_DEDUP" not in src:
+                src = "#ifndef REMAP_FILE_DEDUP\n#define REMAP_FILE_DEDUP (1U << 0)\n#endif\n" + src
+            src = src.replace("orig->f_op->iopoll(kiocb, spin)", "(-EOPNOTSUPP)")
+            src = src.replace("fp->f_op->iopoll ? ksu_wrapper_iopoll : NULL", "NULL")
+            src = src.replace("p->ops.iopoll =", "// p->ops.iopoll =")
+            src = src.replace("orig->f_op->remap_file_range", "NULL")
+            src = src.replace("fp->f_op->remap_file_range ? ksu_wrapper_remap_file_range : NULL", "NULL")
+            src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
+            fw.write_text(src)
+        EOF
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
         CONFIG_KSU=y
