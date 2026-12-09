@@ -1,4 +1,4 @@
-name: Build LineageOS OPlus SM8250 KernelSU-Next
+name: Build LineageOS OPlus SM8250 KernelSU-Next + SUSFS
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
           git ccache automake flex lzop bison gperf build-essential \
           curl zlib1g-dev g++-multilib bzip2 libbz2-dev liblz4-tool \
           make squashfs-tools dpkg-dev libssl-dev python3 bc \
-          libc6-dev-i386 libncurses-dev zip
+          libc6-dev-i386 libncurses-dev zip patch
         mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
 
     - name: Cache Clang toolchain
@@ -48,7 +48,7 @@ jobs:
         tar -C clang-aosp -zxvf "${CLANG_VERSION}.tar.gz"
         rm -f "${CLANG_VERSION}.tar.gz"
 
-    - name: Download kernel source
+    - name: Download kernel source & SUSFS (kernel-4.19)
       run: |
         cd "$GITHUB_WORKSPACE/kernel_workspace"
         git clone --recursive --depth=1 \
@@ -56,13 +56,27 @@ jobs:
           https://github.com/LineageOS/android_kernel_oneplus_sm8250 \
           android-kernel
 
-    - name: Set up KernelSU-Next (Non-GKI 4.19)
+        git clone --depth=1 \
+          -b kernel-4.19 \
+          https://gitlab.com/simonpunk/susfs4ksu.git \
+          susfs4ksu
+
+    - name: Set up KernelSU-Next & Apply SUSFS Patches
       run: |
         cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
         curl -LSs \
           "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
           | bash -s legacy
+
+        cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
+        cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+
+        patch -p1 --fuzz=3 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
+
+        cd KernelSU-Next
+        patch -p1 --fuzz=3 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+        cd ..
 
         python3 - << 'EOF'
         from pathlib import Path
@@ -83,6 +97,19 @@ jobs:
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
         CONFIG_KSU=y
+        CONFIG_KSU_SUSFS=y
+        CONFIG_KSU_SUSFS_SUS_PATH=y
+        CONFIG_KSU_SUSFS_SUS_MOUNT=y
+        CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+        CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+        CONFIG_KSU_SUSFS_SUS_KSTAT=y
+        CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+        CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+        CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+        CONFIG_KSU_SUSFS_ENABLE_LOG=y
+        CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+        CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+        CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         CONFIG_KPROBES=y
         CONFIG_HAVE_KPROBES=y
         CONFIG_KPROBE_EVENTS=y
@@ -116,7 +143,7 @@ jobs:
         cat << 'EOF' > AnyKernel3/anykernel.sh
         ### AnyKernel3 Ramdisk Mod Script
         properties() { '
-        kernel.string=OPlus-SM8250-KSUNext
+        kernel.string=OPlus-SM8250-KSUNext-SUSFS
         do.devicecheck=1
         do.modules=0
         do.systemless=0
@@ -138,11 +165,11 @@ jobs:
         EOF
 
         cp android-kernel/out/arch/arm64/boot/Image AnyKernel3/Image
-        cd AnyKernel3 && zip -r9 ../AK3-OPlus-SM8250-KSUNext-lemonades.zip *
+        cd AnyKernel3 && zip -r9 ../AK3-OPlus-SM8250-KSUNext-SUSFS-lemonades.zip *
 
     - name: Upload Flashable AnyKernel3 Zip
       uses: actions/upload-artifact@v4
       with:
-        name: AK3-OPlus-SM8250-KSUNext-lemonades
-        path: ${{ github.workspace }}/kernel_workspace/AK3-OPlus-SM8250-KSUNext-lemonades.zip
+        name: AK3-OPlus-SM8250-KSUNext-SUSFS-lemonades
+        path: ${{ github.workspace }}/kernel_workspace/AK3-OPlus-SM8250-KSUNext-SUSFS-lemonades.zip
         if-no-files-found: error
