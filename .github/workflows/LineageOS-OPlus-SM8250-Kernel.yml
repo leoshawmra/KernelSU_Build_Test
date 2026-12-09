@@ -48,7 +48,7 @@ jobs:
         tar -C clang-aosp -zxvf "${CLANG_VERSION}.tar.gz"
         rm -f "${CLANG_VERSION}.tar.gz"
 
-    - name: Download kernel source & SUSFS (kernel-4.19)
+    - name: Download kernel source & SUSFS
       run: |
         cd "$GITHUB_WORKSPACE/kernel_workspace"
         git clone --recursive --depth=1 \
@@ -61,7 +61,7 @@ jobs:
           https://gitlab.com/simonpunk/susfs4ksu.git \
           susfs4ksu
 
-    - name: Set up KernelSU-Next & Apply SUSFS Patches
+    - name: Set up KernelSU-Next & SUSFS (Non-GKI 4.19)
       run: |
         cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
@@ -72,11 +72,20 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
 
-        patch -p1 --fuzz=3 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
+        patch -p1 --fuzz=3 --no-backup-if-mismatch \
+          < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
+          || true
 
-        cd KernelSU-Next
-        patch -p1 --fuzz=3 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
-        cd ..
+        if [ -d KernelSU-Next ] && [ -f "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+          (
+            cd KernelSU-Next
+            patch -p1 --fuzz=3 --no-backup-if-mismatch \
+              < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
+              || true
+          )
+        fi
+
+        find . -name "*.rej" -print
 
         python3 - << 'EOF'
         from pathlib import Path
