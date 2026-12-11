@@ -76,7 +76,6 @@ jobs:
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
 
-        # Reset any partially broken KernelSU-Next tree before applying clean compatibility patches
         KSU_DIR=""
         if [ -d "KernelSU-Next/kernel" ]; then
           KSU_DIR="KernelSU-Next/kernel"
@@ -110,18 +109,29 @@ jobs:
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
 
-        # 2. Fix alloc_vfsmnt(name, should_spoof, custom_mnt_id) calls in fs/namespace.c
+        # 2. Fix alloc_vfsmnt(...) call sites in fs/namespace.c without touching its declaration
         ns = Path("fs/namespace.c")
         if ns.exists():
-            ns_src = ns.read_text()
-            ns_src = re.sub(
-                r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*\)',
-                r'alloc_vfsmnt(\1, false, 0)',
-                ns_src,
-            )
-            ns.write_text(ns_src)
+            ns_lines = ns.read_text().splitlines()
+            fixed_ns = []
+            for line in ns_lines:
+                if "struct mount *alloc_vfsmnt" in line or "const char *" in line:
+                    line = line.replace("alloc_vfsmnt(const char *name, false, 0)", "alloc_vfsmnt(const char *name)")
+                else:
+                    line = re.sub(
+                        r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*\)',
+                        r'alloc_vfsmnt(\1, false, 0)',
+                        line,
+                    )
+                    line = re.sub(
+                        r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*,\s*false\s*,\s*0\s*,\s*false\s*,\s*0\s*\)',
+                        r'alloc_vfsmnt(\1, false, 0)',
+                        line,
+                    )
+                fixed_ns.append(line)
+            ns.write_text("\n".join(fixed_ns) + "\n")
 
-        # 3. Clean up broken SUSFS hunks in drivers/kernelsu/selinux/selinux.c & rules.c
+        # 3. Clean up broken SUSFS hunks and orphan lines in drivers/kernelsu/selinux/selinux.c
         sel = Path("drivers/kernelsu/selinux/selinux.c")
         if sel.exists():
             lines = sel.read_text().splitlines()
@@ -144,11 +154,11 @@ jobs:
                     "ZYGOTE_CONTEXT",
                     "ADBD_CONTEXT",
                     "cached_zygote_sid",
+                    "cached_adbd_sid",
                 ]):
                     continue
                 cleaned.append(line)
 
-            # Balance braces if a prior hunk left an unclosed block
             balance = 0
             balanced = []
             for line in cleaned:
