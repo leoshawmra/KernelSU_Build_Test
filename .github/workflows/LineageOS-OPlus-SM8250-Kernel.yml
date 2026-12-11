@@ -125,11 +125,10 @@ jobs:
             )
             ns.write_text(ns_src)
 
-        # 3. Clean up broken SUSFS hunks and ensure valid return statements in selinux.c
+        # 3. Repair selinux.c without stripping valid function opening braces
         sel = Path("drivers/kernelsu/selinux/selinux.c")
         if sel.exists():
             src = sel.read_text()
-            # Remove any prior stub block we appended so we can cleanly replace it
             marker = "/* KSU_SUSFS_SELINUX_HELPERS */"
             if marker in src:
                 src = src.split(marker, 1)[0]
@@ -138,7 +137,6 @@ jobs:
             cleaned = []
             skip_depth = None
             for line in lines:
-                stripped = line.strip()
                 if skip_depth is not None:
                     skip_depth += line.count("{") - line.count("}")
                     if skip_depth <= 0:
@@ -171,12 +169,20 @@ jobs:
                     continue
                 cleaned.append(line)
 
-            # Drop stray lone braces left over from removed blocks
-            filtered = []
-            for line in cleaned:
-                if line.strip() in ("{", "}"):
-                    continue
-                filtered.append(line)
+            # Ensure any function signature line not ending in ';' or '{' opens with '{'
+            repaired = []
+            for i, line in enumerate(cleaned):
+                repaired.append(line)
+                s = line.strip()
+                if (
+                    s.startswith(("static ", "int ", "bool ", "void ", "u32 "))
+                    and "(" in s
+                    and s.endswith(")")
+                    and not s.endswith(";")
+                ):
+                    nxt = cleaned[i + 1].strip() if i + 1 < len(cleaned) else ""
+                    if not nxt.startswith("{"):
+                        repaired.append("{")
 
             helper_block = f"""{marker}
         #ifndef KERNEL_ZYGOTE_DOMAIN
@@ -241,8 +247,8 @@ jobs:
             return unlikely(susfs_get_current_sid() == susfs_init_sid);
         }}
         """
-            filtered.append(helper_block.strip())
-            sel.write_text("\n".join(filtered) + "\n")
+            repaired.append(helper_block.strip())
+            sel.write_text("\n".join(repaired) + "\n")
 
         # 4. Ensure rules.c has declarations if it calls susfs_set_*_sid()
         rules = Path("drivers/kernelsu/selinux/rules.c")
