@@ -116,7 +116,15 @@ jobs:
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
 
-        # 2. Apply vfs_kern_mount and clone_mnt SUSFS mount logic in fs/namespace.c
+        # 2. Fix mmap_sem -> mmap_lock in drivers/kernelsu/util.c if struct mm_struct uses mmap_lock
+        util_c = Path("drivers/kernelsu/util.c")
+        if util_c.exists():
+            u_src = util_c.read_text()
+            if "mmap_sem" in u_src:
+                u_src = u_src.replace("mmap_sem", "mmap_lock")
+                util_c.write_text(u_src)
+
+        # 3. Apply vfs_kern_mount and clone_mnt SUSFS mount logic in fs/namespace.c
         ns = Path("fs/namespace.c")
         if ns.exists():
             ns_src = ns.read_text()
@@ -181,7 +189,7 @@ jobs:
 
             ns.write_text(ns_src)
 
-        # 3. Add SUSFS SELinux helper declarations & definitions cleanly
+        # 4. Add SUSFS SELinux helper declarations & definitions cleanly
         sel_h = Path("drivers/kernelsu/selinux/selinux.h")
         if sel_h.exists():
             h_src = sel_h.read_text()
