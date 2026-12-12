@@ -7,8 +7,6 @@ env:
   TZ: Asia/Shanghai
   CLANG_VERSION: clang-r547379
   Lineage_VERSION: lineage-24.0
-  # Pin KernelSU-Next to a legacy commit/tag compatible with UAPI 5 (ksud 3.4.2)
-  KSU_NEXT_REF: legacy
 
 jobs:
   build:
@@ -63,7 +61,7 @@ jobs:
           https://gitlab.com/simonpunk/susfs4ksu.git \
           susfs4ksu
 
-    - name: Set up KernelSU-Next & SUSFS (Non-GKI 4.19, UAPI 5)
+    - name: Set up KernelSU-Next & SUSFS (Non-GKI 4.19)
       run: |
         cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
@@ -71,36 +69,106 @@ jobs:
           "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
           | bash -s legacy
 
-        # Checkout commit in KernelSU-Next before UAPI 6 bump (compatible with ksud 3.4.2 UAPI 5)
-        if [ -d "KernelSU-Next/.git" ]; then
-          git -C KernelSU-Next fetch --all --tags
-          UAPI5_COMMIT=$(git -C KernelSU-Next log -n 1 --format=%H -S "uapi: 6" --grep="uapi" 2>/dev/null || true)
-          if [ -z "$UAPI5_COMMIT" ]; then
-            UAPI6_COMMIT=$(git -C KernelSU-Next log -n 1 --format=%H -S "6" -- "**/uapi.h" "**/ksu.h" 2>/dev/null || true)
-            if [ -n "$UAPI6_COMMIT" ]; then
-              UAPI5_COMMIT=$(git -C KernelSU-Next rev-parse "${UAPI6_COMMIT}~1")
-            fi
-          fi
-          if [ -n "$UAPI5_COMMIT" ]; then
-            echo "Pinning KernelSU-Next to UAPI 5 commit: $UAPI5_COMMIT"
-            git -C KernelSU-Next checkout -f "$UAPI5_COMMIT"
-          else
-            echo "Warning: Could not auto-locate UAPI 5 commit; keeping legacy HEAD"
-          fi
-        fi
+        echo "=== susfs4ksu patch files ==="
+        find "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches" -maxdepth 3 -type f
 
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+
+        KSU_PATCH=$(find "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches" -name "*susfs_for_ksu*.patch" | head -n 1 || true)
+        if [ -n "$KSU_PATCH" ]; then
+          echo "=== Applying $KSU_PATCH ==="
+          patch -d KernelSU-Next -p1 --fuzz=3 --no-backup-if-mismatch < "$KSU_PATCH" || true
+        fi
 
         echo "=== Applying 50_add_susfs_in_kernel-4.19.patch ==="
         patch -p1 --fuzz=3 --no-backup-if-mismatch \
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
 
-        find . -name "*.rej" -delete
+        if find . -name "*.rej" | grep -q .; then
+          echo "=== Rejected hunks ==="
+          find . -name "*.rej" -exec head -n 60 {} +
+          find . -name "*.rej" -delete
+        fi
 
         python3 - << 'EOF'
         from pathlib import Path
+
+        # 0. Ensure CONFIG_KSU_SUSFS symbols exist in KernelSU-Next Kconfig
+        ksu_kcfg = Path("drivers/kernelsu/Kconfig")
+        if ksu_kcfg.exists():
+            k_src = ksu_kcfg.read_text()
+            if "config KSU_SUSFS" not in k_src:
+                k_src += """
+        config KSU_SUSFS
+            bool "KernelSU addon - SUSFS"
+            depends on KSU
+            default y
+            help
+              Patchset to make KernelSU harder to detect
+
+        config KSU_SUSFS_SUS_PATH
+            bool "Enable to hide sus path"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_SUS_MOUNT
+            bool "Enable to hide sus mounts"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+            bool "Enable auto add default ksu mounts to susfs"
+            depends on KSU_SUSFS_SUS_MOUNT
+            default y
+
+        config KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+            bool "Enable auto add bind mounts to susfs"
+            depends on KSU_SUSFS_SUS_MOUNT
+            default y
+
+        config KSU_SUSFS_SUS_KSTAT
+            bool "Enable to spoof kstat for sus mounts/paths"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_TRY_UMOUNT
+            bool "Enable to use susfs try_umount"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+            bool "Enable auto add try_umount for bind mounts"
+            depends on KSU_SUSFS_TRY_UMOUNT
+            default y
+
+        config KSU_SUSFS_SPOOF_UNAME
+            bool "Enable to spoof uname"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_ENABLE_LOG
+            bool "Enable susfs log"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+            bool "Enable to hide ksu and susfs symbols from /proc/kallsyms"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+            bool "Enable to spoof /proc/bootconfig and /proc/cmdline"
+            depends on KSU_SUSFS
+            default y
+
+        config KSU_SUSFS_OPEN_REDIRECT
+            bool "Enable to redirect open file"
+            depends on KSU_SUSFS
+            default y
+        """
+                ksu_kcfg.write_text(k_src)
 
         # 1. Fix file_wrapper.c on 4.19
         fw = Path("drivers/kernelsu/infra/file_wrapper.c")
@@ -337,17 +405,13 @@ jobs:
         DEFCONFIG="vendor/kona-perf_defconfig vendor/oplus.config"
 
         make O=out CC=clang $BA_CMD $EX_CMD $DEFCONFIG
-
-        # Force CONFIG_KSU=y and CONFIG_KSU_SUSFS=y in .config before compiling
-        scripts/config --file out/.config --enable CONFIG_KSU
-        scripts/config --file out/.config --enable CONFIG_KSU_SUSFS
+        scripts/config --file out/.config --enable CONFIG_KSU --enable CONFIG_KSU_SUSFS
         make O=out CC=clang $BA_CMD $EX_CMD olddefconfig
-
         grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=" out/.config
-        make -j$(nproc --all) O=out CC=clang $BA_CMD $EX_CMD
 
-        # Verify KernelSU object files actually built into vmlinux/Image
+        make -j$(nproc --all) O=out CC=clang $BA_CMD $EX_CMD
         test -f out/drivers/kernelsu/ksu.o
+        test -f out/fs/susfs.o
 
     - name: Prepare AnyKernel3 for OnePlus 9R (lemonades)
       run: |
