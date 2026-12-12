@@ -72,30 +72,36 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
 
+        echo "=== Applying 50_add_susfs_in_kernel-4.19.patch ==="
         patch -p1 --fuzz=3 --no-backup-if-mismatch \
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
 
-        KSU_DIR=""
-        if [ -d "KernelSU-Next/kernel" ]; then
-          KSU_DIR="KernelSU-Next/kernel"
-        elif [ -d "KernelSU-Next" ]; then
-          KSU_DIR="KernelSU-Next"
-        elif [ -d "drivers/kernelsu" ]; then
-          KSU_DIR="drivers/kernelsu"
+        if [ -d KernelSU-Next ] && [ -f "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+          echo "=== Applying 10_enable_susfs_for_ksu.patch in KernelSU-Next ==="
+          (
+            cd KernelSU-Next
+            patch -p1 --fuzz=3 --no-backup-if-mismatch \
+              < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
+              || true
+          )
         fi
 
-        if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
-          git -C "$KSU_DIR" reset --hard HEAD && git -C "$KSU_DIR" clean -fd
+        echo "=== Checking .rej files ==="
+        REJ_FILES=$(find . -name "*.rej" | sort)
+        if [ -n "$REJ_FILES" ]; then
+          echo "FOUND REJECTED HUNKS:"
+          for f in $REJ_FILES; do
+            echo "----- $f -----"
+            cat "$f"
+          done
+          exit 1
         fi
-
-        find . -name "*.rej" -print
+        echo "No .rej files found."
 
         python3 - << 'EOF'
-        import re
         from pathlib import Path
 
-        # 1. Fix file_wrapper.c on 4.19
         fw = Path("drivers/kernelsu/infra/file_wrapper.c")
         if fw.exists():
             src = fw.read_text()
@@ -108,160 +114,6 @@ jobs:
             src = src.replace("fp->f_op->remap_file_range ? ksu_wrapper_remap_file_range : NULL", "NULL")
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
-
-        # 2. Match alloc_vfsmnt(name) calls to 1-arg signature in fs/namespace.c
-        ns = Path("fs/namespace.c")
-        if ns.exists():
-            ns_src = ns.read_text()
-            ns_src = re.sub(
-                r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*,\s*[^,\)\n]+\s*,\s*[^\)\n]+\s*\)',
-                r'alloc_vfsmnt(\1)',
-                ns_src,
-            )
-            ns_src = re.sub(
-                r'\balloc_vfsmnt\(\s*([^,\)\n]+)\s*,\s*[^,\)\n]+\s*,\s*[^,\)\n]+\s*,\s*[^,\)\n]+\s*,\s*[^\)\n]+\s*\)',
-                r'alloc_vfsmnt(\1)',
-                ns_src,
-            )
-            ns.write_text(ns_src)
-
-        # 3. Repair selinux.c without stripping valid function opening braces
-        sel = Path("drivers/kernelsu/selinux/selinux.c")
-        if sel.exists():
-            src = sel.read_text()
-            marker = "/* KSU_SUSFS_SELINUX_HELPERS */"
-            if marker in src:
-                src = src.split(marker, 1)[0]
-
-            lines = src.splitlines()
-            cleaned = []
-            skip_depth = None
-            for line in lines:
-                if skip_depth is not None:
-                    skip_depth += line.count("{") - line.count("}")
-                    if skip_depth <= 0:
-                        skip_depth = None
-                    continue
-
-                if any(tok in line for tok in [
-                    "susfs_is_sid_equal",
-                    "susfs_set_zygote_sid",
-                    "susfs_is_current_zygote_domain",
-                    "susfs_set_ksu_sid",
-                    "susfs_is_current_ksu_domain",
-                    "susfs_set_init_sid",
-                    "susfs_is_current_init_domain",
-                    "susfs_zygote_sid",
-                    "susfs_ksu_sid",
-                    "susfs_init_sid",
-                    "KERNEL_ZYGOTE_DOMAIN",
-                    "KERNEL_SU_DOMAIN",
-                    "KERNEL_INIT_DOMAIN",
-                    "ZYGOTE_CONTEXT",
-                    "ADBD_CONTEXT",
-                    "cached_zygote_sid",
-                    "cached_adbd_sid",
-                ]):
-                    if "{" in line:
-                        d = line.count("{") - line.count("}")
-                        if d > 0:
-                            skip_depth = d
-                    continue
-                cleaned.append(line)
-
-            # Ensure any function signature line not ending in ';' or '{' opens with '{'
-            repaired = []
-            for i, line in enumerate(cleaned):
-                repaired.append(line)
-                s = line.strip()
-                if (
-                    s.startswith(("static ", "int ", "bool ", "void ", "u32 "))
-                    and "(" in s
-                    and s.endswith(")")
-                    and not s.endswith(";")
-                ):
-                    nxt = cleaned[i + 1].strip() if i + 1 < len(cleaned) else ""
-                    if not nxt.startswith("{"):
-                        repaired.append("{")
-
-            helper_block = f"""{marker}
-        #ifndef KERNEL_ZYGOTE_DOMAIN
-        #define KERNEL_ZYGOTE_DOMAIN "u:r:zygote:s0"
-        #endif
-        #ifndef KERNEL_SU_DOMAIN
-        #define KERNEL_SU_DOMAIN "u:r:su:s0"
-        #endif
-        #ifndef KERNEL_INIT_DOMAIN
-        #define KERNEL_INIT_DOMAIN "u:r:init:s0"
-        #endif
-
-        static u32 susfs_zygote_sid;
-        static u32 susfs_ksu_sid;
-        static u32 susfs_init_sid;
-
-        static u32 susfs_get_current_sid(void)
-        {{
-            u32 sid = 0;
-            security_task_getsecid(current, &sid);
-            return sid;
-        }}
-
-        static void susfs_set_sid(const char *secctx_name, u32 *out_sid)
-        {{
-            int err;
-            u32 sid = 0;
-            if (!secctx_name || !out_sid)
-                return;
-            err = security_secctx_to_secid(secctx_name, strlen(secctx_name), &sid);
-            if (!err)
-                *out_sid = sid;
-        }}
-
-        void susfs_set_zygote_sid(void)
-        {{
-            susfs_set_sid(KERNEL_ZYGOTE_DOMAIN, &susfs_zygote_sid);
-        }}
-
-        bool susfs_is_current_zygote_domain(void)
-        {{
-            return unlikely(susfs_get_current_sid() == susfs_zygote_sid);
-        }}
-
-        void susfs_set_ksu_sid(void)
-        {{
-            susfs_set_sid(KERNEL_SU_DOMAIN, &susfs_ksu_sid);
-        }}
-
-        bool susfs_is_current_ksu_domain(void)
-        {{
-            return unlikely(susfs_get_current_sid() == susfs_ksu_sid);
-        }}
-
-        void susfs_set_init_sid(void)
-        {{
-            susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid);
-        }}
-
-        bool susfs_is_current_init_domain(void)
-        {{
-            return unlikely(susfs_get_current_sid() == susfs_init_sid);
-        }}
-        """
-            repaired.append(helper_block.strip())
-            sel.write_text("\n".join(repaired) + "\n")
-
-        # 4. Ensure rules.c has declarations if it calls susfs_set_*_sid()
-        rules = Path("drivers/kernelsu/selinux/rules.c")
-        if rules.exists():
-            r_src = rules.read_text()
-            if "susfs_set_init_sid(" in r_src and "void susfs_set_init_sid(void);" not in r_src:
-                decls = (
-                    "void susfs_set_init_sid(void);\n"
-                    "void susfs_set_ksu_sid(void);\n"
-                    "void susfs_set_zygote_sid(void);\n"
-                )
-                r_src = decls + r_src
-                rules.write_text(r_src)
         EOF
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
