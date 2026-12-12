@@ -81,12 +81,10 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
 
-          # 1. Place KernelSU-Next driver at drivers/kernelsu
           rm -rf android-kernel/drivers/kernelsu android-kernel/KernelSU
           cp -r ksu-next/kernel android-kernel/drivers/kernelsu
           cp -r ksu-next/uapi android-kernel/drivers/kernelsu/include/uapi_ksunext 2>/dev/null || true
 
-          # Ensure drivers/kernelsu is hooked into drivers/Makefile and drivers/Kconfig
           if ! grep -q "drivers/kernelsu" android-kernel/drivers/Makefile; then
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> android-kernel/drivers/Makefile
           fi
@@ -94,14 +92,12 @@ jobs:
             sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' android-kernel/drivers/Kconfig
           fi
 
-          # 2. Copy SUSFS filesystem/header files and apply kernel patch
           cp -rn susfs4ksu/kernel_patches/fs/* android-kernel/fs/
           cp -rn susfs4ksu/kernel_patches/include/linux/* android-kernel/include/linux/
 
           cd android-kernel
           patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
 
-          # 3. Fix fs/namespace.c alloc_vfsmnt call if present
           python3 - <<'PY'
           from pathlib import Path
 
@@ -109,7 +105,6 @@ jobs:
           src = p.read_text()
           old = 'mnt = alloc_vfsmnt(fc->source ?: "none");'
           new = 'mnt = alloc_vfsmnt(fc->source ?: "none", false);'
-          # Only adjust if alloc_vfsmnt expects a second bool arg in this tree
           if old in src and "alloc_vfsmnt(const char *name, bool" in Path("fs/internal.h").read_text():
               p.write_text(src.replace(old, new, 1))
               print("Updated alloc_vfsmnt call in fs/namespace.c")
@@ -122,7 +117,6 @@ jobs:
           set -euo pipefail
           cd kernel_workspace/android-kernel
 
-          # Include susfs_def.h where needed
           python3 - <<'PY'
           from pathlib import Path
 
@@ -140,19 +134,19 @@ jobs:
               sc = sc.replace('#include "uapi/supercall.h"', '#include "uapi/supercall.h"\n#include <linux/susfs_def.h>', 1)
 
           handler_snippet = """
-#ifdef CONFIG_KSU_SUSFS
-	if (magic2 == CMD_SUSFS_SHOW_VERSION) {
-		int err = 0;
-		if (current_uid().val != 0)
-			return 0;
-		if (susfs_show_version((void __user *)*arg))
-			err = -EFAULT;
-		if (copy_to_user((void __user *)*arg, &err, sizeof(err)))
-			pr_info("sys_reboot: CMD_SUSFS_SHOW_VERSION reply fail\\n");
-		return 0;
-	}
-#endif
-"""
+          #ifdef CONFIG_KSU_SUSFS
+          \tif (magic2 == CMD_SUSFS_SHOW_VERSION) {
+          \t\tint err = 0;
+          \t\tif (current_uid().val != 0)
+          \t\t\treturn 0;
+          \t\tif (susfs_show_version((void __user *)*arg))
+          \t\t\terr = -EFAULT;
+          \t\tif (copy_to_user((void __user *)*arg, &err, sizeof(err)))
+          \t\t\tpr_info("sys_reboot: CMD_SUSFS_SHOW_VERSION reply fail\\n");
+          \t\treturn 0;
+          \t}
+          #endif
+          """
           target_marker = "if (magic2 == CHANGE_KSUVER) {"
           if "CMD_SUSFS_SHOW_VERSION" not in sc and target_marker in sc:
               sc = sc.replace(target_marker, handler_snippet + "\n\t" + target_marker, 1)
@@ -189,7 +183,6 @@ jobs:
             LLVM_IAS=1
           )
 
-          # Fallback to vendor kona/lemonades defconfig if requested name is a fragment
           if [ -f "arch/arm64/configs/${{ github.event.inputs.defconfig_target }}" ]; then
             make "${MAKE_ARGS[@]}" "${{ github.event.inputs.defconfig_target }}"
           elif [ -f "arch/arm64/configs/vendor/kona-perf_defconfig" ]; then
@@ -198,7 +191,6 @@ jobs:
             make "${MAKE_ARGS[@]}" defconfig
           fi
 
-          # Enable KSU and SUSFS options in .config
           ./scripts/config --file out/.config \
             -e KSU \
             -e KSU_SUSFS \
