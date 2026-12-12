@@ -69,6 +69,11 @@ jobs:
           "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
           | bash -s legacy
 
+        # Reset any partially patched KernelSU-Next files so selinux.c stays valid
+        if [ -d "KernelSU-Next/.git" ]; then
+          git -C KernelSU-Next checkout -- .
+        fi
+
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
 
@@ -76,21 +81,6 @@ jobs:
         patch -p1 --fuzz=3 --no-backup-if-mismatch \
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
-
-        KSU_PATCH="$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-        if [ -f "$KSU_PATCH" ]; then
-          echo "=== Applying 10_enable_susfs_for_ksu.patch to drivers/kernelsu ==="
-          python3 - << 'PYEOF'
-        from pathlib import Path
-
-        patch_path = Path("/home/runner/work/KernelSU_Build_Test/KernelSU_Build_Test/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch")
-        text = patch_path.read_text()
-        # Rewrite a/kernel/ -> a/drivers/kernelsu/ and b/kernel/ -> b/drivers/kernelsu/
-        text = text.replace("a/kernel/", "a/drivers/kernelsu/").replace("b/kernel/", "b/drivers/kernelsu/")
-        Path("/tmp/ksu_susfs.patch").write_text(text)
-        PYEOF
-          patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < /tmp/ksu_susfs.patch || true
-        fi
 
         find . -name "*.rej" -delete
 
@@ -199,7 +189,7 @@ jobs:
         if ns.exists():
             ns_src = ns.read_text()
 
-            for arg_expr in ['name', 'fc->source ?: "none"']:
+            for arg_expr in ['fc->source ?: "none"', 'name']:
                 vfs_target = f"""\tif (!type)
         \t\treturn ERR_PTR(-ENODEV);
 
