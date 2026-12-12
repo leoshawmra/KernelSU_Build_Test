@@ -69,33 +69,35 @@ jobs:
           "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
           | bash -s legacy
 
-        echo "=== susfs4ksu patch files ==="
-        find "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches" -maxdepth 3 -type f
-
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/fs/"* fs/
         cp "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/include/linux/"* include/linux/
-
-        KSU_PATCH=$(find "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches" -name "*susfs_for_ksu*.patch" | head -n 1 || true)
-        if [ -n "$KSU_PATCH" ]; then
-          echo "=== Applying $KSU_PATCH ==="
-          patch -d KernelSU-Next -p1 --fuzz=3 --no-backup-if-mismatch < "$KSU_PATCH" || true
-        fi
 
         echo "=== Applying 50_add_susfs_in_kernel-4.19.patch ==="
         patch -p1 --fuzz=3 --no-backup-if-mismatch \
           < "$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch" \
           || true
 
-        if find . -name "*.rej" | grep -q .; then
-          echo "=== Rejected hunks ==="
-          find . -name "*.rej" -exec head -n 60 {} +
-          find . -name "*.rej" -delete
+        KSU_PATCH="$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+        if [ -f "$KSU_PATCH" ]; then
+          echo "=== Applying 10_enable_susfs_for_ksu.patch to drivers/kernelsu ==="
+          python3 - << 'PYEOF'
+        from pathlib import Path
+
+        patch_path = Path("/home/runner/work/KernelSU_Build_Test/KernelSU_Build_Test/kernel_workspace/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch")
+        text = patch_path.read_text()
+        # Rewrite a/kernel/ -> a/drivers/kernelsu/ and b/kernel/ -> b/drivers/kernelsu/
+        text = text.replace("a/kernel/", "a/drivers/kernelsu/").replace("b/kernel/", "b/drivers/kernelsu/")
+        Path("/tmp/ksu_susfs.patch").write_text(text)
+        PYEOF
+          patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < /tmp/ksu_susfs.patch || true
         fi
+
+        find . -name "*.rej" -delete
 
         python3 - << 'EOF'
         from pathlib import Path
 
-        # 0. Ensure CONFIG_KSU_SUSFS symbols exist in KernelSU-Next Kconfig
+        # 0. Ensure CONFIG_KSU_SUSFS symbols exist in drivers/kernelsu/Kconfig
         ksu_kcfg = Path("drivers/kernelsu/Kconfig")
         if ksu_kcfg.exists():
             k_src = ksu_kcfg.read_text()
@@ -197,25 +199,27 @@ jobs:
         if ns.exists():
             ns_src = ns.read_text()
 
-            vfs_target = """\tif (!type)
+            for arg_expr in ['name', 'fc->source ?: "none"']:
+                vfs_target = f"""\tif (!type)
         \t\treturn ERR_PTR(-ENODEV);
 
-        \tmnt = alloc_vfsmnt(name);"""
-            vfs_repl = """\tif (!type)
+        \tmnt = alloc_vfsmnt({arg_expr});"""
+                vfs_repl = f"""\tif (!type)
         \t\treturn ERR_PTR(-ENODEV);
 
         #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-        \tif (unlikely(susfs_is_current_ksu_domain())) {
-        \t\tmnt = alloc_vfsmnt(name, true, 0);
+        \tif (unlikely(susfs_is_current_ksu_domain())) {{
+        \t\tmnt = alloc_vfsmnt({arg_expr}, true, 0);
         \t\tgoto bypass_orig_flow;
-        \t}
-        \tmnt = alloc_vfsmnt(name, false, 0);
+        \t}}
+        \tmnt = alloc_vfsmnt({arg_expr}, false, 0);
         bypass_orig_flow:
         #else
-        \tmnt = alloc_vfsmnt(name);
+        \tmnt = alloc_vfsmnt({arg_expr});
         #endif"""
-            if vfs_target in ns_src and "bypass_orig_flow:" not in ns_src:
-                ns_src = ns_src.replace(vfs_target, vfs_repl, 1)
+                if vfs_target in ns_src and "bypass_orig_flow:" not in ns_src:
+                    ns_src = ns_src.replace(vfs_target, vfs_repl, 1)
+                    break
 
             clone_target = """\tstruct mount *mnt;
         \tint err;
@@ -256,116 +260,6 @@ jobs:
                 ns_src = ns_src.replace(clone_target, clone_repl, 1)
 
             ns.write_text(ns_src)
-
-        # 4. Add SUSFS SELinux helper declarations & definitions cleanly
-        sel_h = Path("drivers/kernelsu/selinux/selinux.h")
-        if sel_h.exists():
-            h_src = sel_h.read_text()
-            if "susfs_is_current_ksu_domain" not in h_src:
-                h_src += """
-        #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-        bool susfs_is_sid_equal(void *sec, u32 sid2);
-        u32 susfs_get_sid_from_name(const char *secctx_name);
-        u32 susfs_get_current_sid(void);
-        void susfs_set_zygote_sid(void);
-        bool susfs_is_current_zygote_domain(void);
-        void susfs_set_ksu_sid(void);
-        bool susfs_is_current_ksu_domain(void);
-        void susfs_set_init_sid(void);
-        bool susfs_is_current_init_domain(void);
-        #endif
-        """
-                sel_h.write_text(h_src)
-
-        sel_c = Path("drivers/kernelsu/selinux/selinux.c")
-        if sel_c.exists():
-            c_src = sel_c.read_text()
-            if "susfs_set_zygote_sid(" not in c_src:
-                c_src += """
-        #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-        #ifndef KERNEL_ZYGOTE_DOMAIN
-        #define KERNEL_ZYGOTE_DOMAIN "u:r:zygote:s0"
-        #endif
-        #ifndef KERNEL_SU_DOMAIN
-        #define KERNEL_SU_DOMAIN "u:r:su:s0"
-        #endif
-        #ifndef KERNEL_INIT_DOMAIN
-        #define KERNEL_INIT_DOMAIN "u:r:init:s0"
-        #endif
-
-        static u32 susfs_zygote_sid;
-        static u32 susfs_ksu_sid;
-        static u32 susfs_init_sid;
-
-        u32 susfs_get_sid_from_name(const char *secctx_name)
-        {
-            u32 sid = 0;
-            if (!secctx_name)
-                return 0;
-            security_secctx_to_secid(secctx_name, strlen(secctx_name), &sid);
-            return sid;
-        }
-
-        u32 susfs_get_current_sid(void)
-        {
-            u32 sid = 0;
-            security_task_getsecid(current, &sid);
-            return sid;
-        }
-
-        bool susfs_is_sid_equal(void *sec, u32 sid2)
-        {
-            struct task_security_struct *tsec = (struct task_security_struct *)sec;
-            if (!tsec)
-                return false;
-            return tsec->sid == sid2;
-        }
-
-        void susfs_set_zygote_sid(void)
-        {
-            susfs_zygote_sid = susfs_get_sid_from_name(KERNEL_ZYGOTE_DOMAIN);
-        }
-
-        bool susfs_is_current_zygote_domain(void)
-        {
-            return unlikely(susfs_get_current_sid() == susfs_zygote_sid);
-        }
-
-        void susfs_set_ksu_sid(void)
-        {
-            susfs_ksu_sid = susfs_get_sid_from_name(KERNEL_SU_DOMAIN);
-        }
-
-        bool susfs_is_current_ksu_domain(void)
-        {
-            return unlikely(susfs_get_current_sid() == susfs_ksu_sid);
-        }
-
-        void susfs_set_init_sid(void)
-        {
-            susfs_init_sid = susfs_get_sid_from_name(KERNEL_INIT_DOMAIN);
-        }
-
-        bool susfs_is_current_init_domain(void)
-        {
-            return unlikely(susfs_get_current_sid() == susfs_init_sid);
-        }
-        #endif
-        """
-                sel_c.write_text(c_src)
-
-        rules_c = Path("drivers/kernelsu/selinux/rules.c")
-        if rules_c.exists():
-            r_src = rules_c.read_text()
-            if "susfs_set_init_sid(" in r_src and "void susfs_set_init_sid(void);" not in r_src:
-                r_src = (
-                    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-                    "void susfs_set_init_sid(void);\n"
-                    "void susfs_set_ksu_sid(void);\n"
-                    "void susfs_set_zygote_sid(void);\n"
-                    "#endif\n"
-                ) + r_src
-                rules_c.write_text(r_src)
         EOF
 
         cat << 'EOF' >> arch/arm64/configs/vendor/kona-perf_defconfig
