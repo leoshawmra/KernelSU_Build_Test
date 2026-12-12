@@ -71,7 +71,7 @@ jobs:
           "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" \
           | bash -s legacy
 
-        # Checkout last commit in KernelSU-Next that still uses KSU_UAPI_VERSION 5 (before UAPI 6 bump)
+        # Checkout commit in KernelSU-Next before UAPI 6 bump (compatible with ksud 3.4.2 UAPI 5)
         if [ -d "KernelSU-Next/.git" ]; then
           git -C KernelSU-Next fetch --all --tags
           UAPI5_COMMIT=$(git -C KernelSU-Next log -n 1 --format=%H -S "uapi: 6" --grep="uapi" 2>/dev/null || true)
@@ -116,7 +116,7 @@ jobs:
             src = src.replace("p->ops.remap_file_range =", "// p->ops.remap_file_range =")
             fw.write_text(src)
 
-        # 2. Fix mmap_sem -> mmap_lock in drivers/kernelsu/util.c if struct mm_struct uses mmap_lock
+        # 2. Fix mmap_sem -> mmap_lock in drivers/kernelsu/util.c if needed
         util_c = Path("drivers/kernelsu/util.c")
         if util_c.exists():
             u_src = util_c.read_text()
@@ -337,7 +337,17 @@ jobs:
         DEFCONFIG="vendor/kona-perf_defconfig vendor/oplus.config"
 
         make O=out CC=clang $BA_CMD $EX_CMD $DEFCONFIG
+
+        # Force CONFIG_KSU=y and CONFIG_KSU_SUSFS=y in .config before compiling
+        scripts/config --file out/.config --enable CONFIG_KSU
+        scripts/config --file out/.config --enable CONFIG_KSU_SUSFS
+        make O=out CC=clang $BA_CMD $EX_CMD olddefconfig
+
+        grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=" out/.config
         make -j$(nproc --all) O=out CC=clang $BA_CMD $EX_CMD
+
+        # Verify KernelSU object files actually built into vmlinux/Image
+        test -f out/drivers/kernelsu/ksu.o
 
     - name: Prepare AnyKernel3 for OnePlus 9R (lemonades)
       run: |
