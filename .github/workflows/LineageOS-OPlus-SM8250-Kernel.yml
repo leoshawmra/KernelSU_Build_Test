@@ -1,159 +1,4 @@
-name: Build OnePlus 9R KernelSU-Next + SUSFS
-
-on:
-  workflow_dispatch:
-    inputs:
-      kernel_branch:
-        description: "LineageOS sm8250 kernel branch"
-        required: true
-        default: "lineage-23.0"
-      ksu_branch:
-        description: "KernelSU-Next branch"
-        required: true
-        default: "legacy"
-      susfs_branch:
-        description: "susfs4ksu branch"
-        required: true
-        default: "kernel-4.19"
-      defconfig_target:
-        description: "Defconfig / fragment target"
-        required: true
-        default: "lemonades_defconfig"
-
-jobs:
-  build-kernel:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Maximize swap space
-        uses: pierotofy/set-swap-space@master
-        with:
-          swap-size-gb: 10
-
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          echo "BUILD_TIME=$(TZ=Asia/Shanghai date '+%y%m%d')" >> "$GITHUB_ENV"
-          sudo apt-get update
-          sudo apt-get install -y \
-            git ccache automake flex bison build-essential zlib1g-dev \
-            libncurses5-dev libc6-dev-i386 bc device-tree-compiler \
-            python3 make libssl-dev libelf-dev dwarves patch rsync curl
-
-      - name: Cache AOSP Clang r547379
-        id: cache-clang
-        uses: actions/cache@v4
-        with:
-          path: kernel_workspace/clang-r547379
-          key: clang-r547379-v1
-
-      - name: Download Clang r547379 if not cached
-        if: steps.cache-clang.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p kernel_workspace/clang-r547379
-          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
-            -o /tmp/clang-r547379.tar.gz
-          tar -xzf /tmp/clang-r547379.tar.gz -C kernel_workspace/clang-r547379
-          rm -f /tmp/clang-r547379.tar.gz
-
-      - name: Clone kernel, KernelSU-Next, susfs4ksu, and AnyKernel3
-        run: |
-          set -euo pipefail
-          mkdir -p kernel_workspace
-          cd kernel_workspace
-
-          git clone --depth=1 -b "${{ github.event.inputs.kernel_branch }}" \
-            https://github.com/LineageOS/android_kernel_oneplus_sm8250.git android-kernel
-
-          git clone --depth=1 -b "${{ github.event.inputs.ksu_branch }}" \
-            https://github.com/KernelSU-Next/KernelSU-Next.git ksu-next
-
-          git clone --depth=1 -b "${{ github.event.inputs.susfs_branch }}" \
-            https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
-
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel3 || \
-            git clone --depth=1 https://github.com/Kernel-SU/AnyKernel3.git anykernel3
-
-          sed -i 's/ -dirty//g' android-kernel/scripts/setlocalversion
-
-      - name: Integrate KernelSU-Next & SUSFS patches
-        run: |
-          set -euo pipefail
-          cd kernel_workspace
-
-          rm -rf android-kernel/drivers/kernelsu android-kernel/KernelSU
-          cp -r ksu-next/kernel android-kernel/drivers/kernelsu
-          cp -r ksu-next/uapi android-kernel/drivers/kernelsu/include/uapi_ksunext 2>/dev/null || true
-
-          if ! grep -q "drivers/kernelsu" android-kernel/drivers/Makefile; then
-            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> android-kernel/drivers/Makefile
-          fi
-          if ! grep -q "drivers/kernelsu/Kconfig" android-kernel/drivers/Kconfig; then
-            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' android-kernel/drivers/Kconfig
-          fi
-
-          cp -rn susfs4ksu/kernel_patches/fs/* android-kernel/fs/
-          cp -rn susfs4ksu/kernel_patches/include/linux/* android-kernel/include/linux/
-
-          cd android-kernel
-          patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch || true
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path("fs/namespace.c")
-          src = p.read_text()
-          old = 'mnt = alloc_vfsmnt(fc->source ?: "none");'
-          new = 'mnt = alloc_vfsmnt(fc->source ?: "none", false);'
-          if old in src and "alloc_vfsmnt(const char *name, bool" in Path("fs/internal.h").read_text():
-              p.write_text(src.replace(old, new, 1))
-              print("Updated alloc_vfsmnt call in fs/namespace.c")
-          else:
-              print("fs/namespace.c alloc_vfsmnt signature checked; no blind replacement needed")
-          PY
-
-      - name: Wire susfs_init and CMD_SUSFS (0x555e1+) into KernelSU-Next
-        run: |
-          set -euo pipefail
-          cd kernel_workspace/android-kernel
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          init_c = Path("drivers/kernelsu/core/init.c")
-          s = init_c.read_text()
-          if "#include <linux/susfs_def.h>" not in s:
-              s = s.replace('#include "ksu.h"', '#include "ksu.h"\n#include <linux/susfs_def.h>', 1)
-          if "susfs_init();" not in s and "ksu_supercalls_init();" in s:
-              s = s.replace("ksu_supercalls_init();", "susfs_init();\n\tksu_supercalls_init();", 1)
-          init_c.write_text(s)
-
-          sc_c = Path("drivers/kernelsu/supercall/supercall.c")
-          sc = sc_c.read_text()
-          if "#include <linux/susfs_def.h>" not in sc:
-              sc = sc.replace('#include "uapi/supercall.h"', '#include "uapi/supercall.h"\n#include <linux/susfs_def.h>', 1)
-
-          handler_snippet = """
-          #ifdef CONFIG_KSU_SUSFS
-          \tif (magic2 == CMD_SUSFS_SHOW_VERSION) {
-          \t\tint err = 0;
-          \t\tif (current_uid().val != 0)
-          \t\t\treturn 0;
-          \t\tif (susfs_show_version((void __user *)*arg))
-          \t\t\terr = -EFAULT;
-          \t\tif (copy_to_user((void __user *)*arg, &err, sizeof(err)))
-          \t\t\tpr_info("sys_reboot: CMD_SUSFS_SHOW_VERSION reply fail\\n");
-          \t\treturn 0;
-          \t}
-          #endif
-          """
-          target_marker = "if (magic2 == CHANGE_KSUVER) {"
-          if "CMD_SUSFS_SHOW_VERSION" not in sc and target_marker in sc:
-              sc = sc.replace(target_marker, handler_snippet + "\n\t" + target_marker, 1)
-          sc_c.write_text(sc)
-          PY
-
-      - name: Configure and build kernel
+- name: Configure and build kernel
         run: |
           set -euo pipefail
           cd kernel_workspace/android-kernel
@@ -205,7 +50,7 @@ jobs:
             -e KSU_SUSFS_OPEN_REDIRECT
 
           make "${MAKE_ARGS[@]}" olddefconfig
-          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image dtbo.img
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image dtbs
 
       - name: Package AnyKernel3 zip & upload artifacts
         run: |
@@ -214,19 +59,7 @@ jobs:
 
           test -f android-kernel/out/arch/arm64/boot/Image
           cp android-kernel/out/arch/arm64/boot/Image anykernel3/Image
-          if [ -f android-kernel/out/arch/arm64/boot/dtbo.img ]; then
-            cp android-kernel/out/arch/arm64/boot/dtbo.img anykernel3/dtbo.img
-          fi
 
           rm -rf anykernel3/.git
           cd anykernel3
           zip -r9 "../AK3-lemonades-KSUNext-SUSFS-${{ env.BUILD_TIME }}.zip" .
-
-      - name: Upload kernel artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: lemonades-KSUNext-SUSFS-${{ env.BUILD_TIME }}
-          path: |
-            kernel_workspace/android-kernel/out/arch/arm64/boot/Image
-            kernel_workspace/AK3-lemonades-KSUNext-SUSFS-*.zip
-          if-no-files-found: error
