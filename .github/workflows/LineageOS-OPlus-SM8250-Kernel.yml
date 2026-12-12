@@ -12,8 +12,9 @@ jobs:
           git clone --depth=1 -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git ksu-next
           git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
 
-          echo "=== ksu-next/kernel/uapi/supercall.h ==="
-          cat ksu-next/kernel/uapi/supercall.h
+          echo "=== Find supercall.h / magic constants in ksu-next ==="
+          find ksu-next -name "supercall.h" -o -name "*magic*" -o -name "ksu.h"
+          grep -rn -E "KSU_INSTALL_MAGIC|CHANGE_MANAGER_UID|CHANGE_KSUVER|CHANGE_SPOOF_UNAME" ksu-next/kernel/ || true
 
-          echo "=== susfs.c (CMD_SUSFS / 0x555e1 / reboot) ==="
-          grep -n -C 8 -E "0x555e1|CMD_SUSFS_SHOW_VERSION|ksu_handle_sys_reboot|susfs_init" susfs4ksu/kernel_patches/fs/susfs.c | head -n 120
+          echo "=== susfs.c (CMD_SUSFS / 0x555e1 / susfs_init) ==="
+          grep -n -C 8 -E "0x555e1|CMD_SUSFS_SHOW_VERSION|susfs_init" susfs4ksu/kernel_patches/fs/susfs.c | head -n 120 || true
