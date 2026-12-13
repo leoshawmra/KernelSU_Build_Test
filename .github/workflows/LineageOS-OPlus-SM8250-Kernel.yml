@@ -2,6 +2,7 @@
         run: |
           set -euo pipefail
           cd kernel_workspace/android-kernel
+
           for rej in fs/namespace.c.rej fs/proc/task_mmu.c.rej include/linux/mount.h.rej; do
             echo "=== $rej ==="
             if [ -f "$rej" ]; then
