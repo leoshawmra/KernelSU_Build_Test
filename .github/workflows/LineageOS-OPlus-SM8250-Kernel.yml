@@ -45,15 +45,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: kernel_workspace/clang-r547379
-          key: clang-r547379-v1
+          key: clang-r547379-v2
 
       - name: Download Clang r547379 if not cached
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          rm -rf kernel_workspace/clang-r547379 /tmp/clang-r547379.tar.gz
           mkdir -p kernel_workspace/clang-r547379
-          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+          curl -fSL --retry 5 --retry-delay 3 --connect-timeout 30 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
             -o /tmp/clang-r547379.tar.gz
+          ls -lh /tmp/clang-r547379.tar.gz
           tar -xzf /tmp/clang-r547379.tar.gz -C kernel_workspace/clang-r547379
           rm -f /tmp/clang-r547379.tar.gz
 
