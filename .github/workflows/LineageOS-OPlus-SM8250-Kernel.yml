@@ -87,7 +87,9 @@ jobs:
 
           rm -rf android-kernel/drivers/kernelsu android-kernel/KernelSU
           cp -r ksu-next/kernel android-kernel/drivers/kernelsu
-          cp -r ksu-next/uapi android-kernel/drivers/kernelsu/include/uapi_ksunext 2>/dev/null || true
+          if [ -d ksu-next/uapi ]; then
+            cp -r ksu-next/uapi android-kernel/drivers/kernelsu/uapi
+          fi
 
           if ! grep -q "drivers/kernelsu" android-kernel/drivers/Makefile; then
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> android-kernel/drivers/Makefile
@@ -116,6 +118,8 @@ jobs:
           if kb.exists():
               ksrc = kb.read_text()
               ksrc = ksrc.replace("$(error -- KernelSU-Next: No hooks were defined, please integrate manual hooks in your kernel!)", "# bypassed hook check")
+              if "-I$(srctree)/drivers/kernelsu/uapi" not in ksrc:
+                  ksrc = "ccflags-y += -I$(srctree)/drivers/kernelsu/uapi -I$(srctree)/drivers/kernelsu\n" + ksrc
               kb.write_text(ksrc)
           PY
 
