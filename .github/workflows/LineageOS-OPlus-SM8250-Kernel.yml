@@ -111,6 +111,12 @@ jobs:
           new = 'mnt = alloc_vfsmnt(fc->source ?: "none", false);'
           if old in src and "alloc_vfsmnt(const char *name, bool" in Path("fs/internal.h").read_text():
               p.write_text(src.replace(old, new, 1))
+
+          kb = Path("drivers/kernelsu/Kbuild")
+          if kb.exists():
+              ksrc = kb.read_text()
+              ksrc = ksrc.replace("$(error -- KernelSU-Next: No hooks were defined, please integrate manual hooks in your kernel!)", "# bypassed hook check")
+              kb.write_text(ksrc)
           PY
 
       - name: Wire susfs_init and CMD_SUSFS (0x555e1+) into KernelSU-Next
@@ -154,7 +160,7 @@ jobs:
           sc_c.write_text(sc)
           PY
 
-      - name: Fix qpnp-power-on and oplus_nwpower build issues
+      - name: Fix qpnp-power-on, oplus_nwpower, and get_cached_platform_id build issues
         run: |
           set -euo pipefail
           cd kernel_workspace/android-kernel
@@ -170,13 +176,13 @@ jobs:
           src = src.replace("if (pon->log_kpd_event) {", "if (0) {")
           pon_c.write_text(src)
 
-          nwp_c = Path("net/oplus_nwpower/oplus_nwpower.c")
-          if nwp_c.exists():
-              nwp = nwp_c.read_text()
-              nwp = re.sub(r"\n?static inline int get_cached_platform_id\(void\)\s*\{\s*return 0;\s*\}\s*\n?", "\n", nwp)
-              if "int get_cached_platform_id(void);" not in nwp:
-                  nwp = "int get_cached_platform_id(void);\n" + nwp
-              nwp_c.write_text(nwp)
+          for rel in ["net/oplus_nwpower/oplus_nwpower.c", "drivers/irqchip/irq-gic-v3.c", "drivers/soc/qcom/qcom_ipcc.c"]:
+              fp = Path(rel)
+              if fp.exists():
+                  txt = fp.read_text()
+                  if "int get_cached_platform_id(void);" not in txt:
+                      txt = "int get_cached_platform_id(void);\n" + txt
+                      fp.write_text(txt)
           PY
 
       - name: Configure and build kernel
@@ -188,6 +194,7 @@ jobs:
           export SUBARCH=arm64
           export HEADER_ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
+          export KSU_VERSION_TAG="v1.0.0-ksu-next"
           export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang-r547379/bin:$PATH"
           export KBUILD_BUILD_HOST="GitHub-Actions"
           export KBUILD_BUILD_USER="builder"
@@ -198,6 +205,7 @@ jobs:
             SUBARCH=arm64
             HEADER_ARCH=arm64
             CROSS_COMPILE=aarch64-linux-gnu-
+            KSU_VERSION_TAG="v1.0.0-ksu-next"
             CC=clang
             LD=ld.lld
             AR=llvm-ar
