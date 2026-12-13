@@ -111,27 +111,7 @@ jobs:
           new = 'mnt = alloc_vfsmnt(fc->source ?: "none", false);'
           if old in src and "alloc_vfsmnt(const char *name, bool" in Path("fs/internal.h").read_text():
               p.write_text(src.replace(old, new, 1))
-              print("Updated alloc_vfsmnt call in fs/namespace.c")
-          else:
-              print("fs/namespace.c alloc_vfsmnt signature checked; no blind replacement needed")
           PY
-
-      - name: Inspect rejected hunks and SUSFS version function
-        run: |
-          set -euo pipefail
-          cd kernel_workspace/android-kernel
-
-          for rej in fs/namespace.c.rej fs/proc/task_mmu.c.rej include/linux/mount.h.rej; do
-            echo "=== $rej ==="
-            if [ -f "$rej" ]; then
-              cat "$rej"
-            else
-              echo "(not present)"
-            fi
-          done
-
-          echo "=== fs/susfs.c version / 0x555e1 / CMD_SUSFS_SHOW_VERSION ==="
-          grep -n -C 10 -E "version|0x555e1|CMD_SUSFS_SHOW_VERSION" fs/susfs.c || true
 
       - name: Wire susfs_init and CMD_SUSFS (0x555e1+) into KernelSU-Next
         run: |
@@ -179,37 +159,24 @@ jobs:
           set -euo pipefail
           cd kernel_workspace/android-kernel
 
-          grep -rn "struct qpnp_pon" drivers/input/misc/ include/ || true
-          grep -rn "get_cached_platform_id" drivers/ net/ include/ arch/ || true
-
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
           pon_c = Path("drivers/input/misc/qpnp-power-on.c")
           src = pon_c.read_text()
-          if "struct qpnp_pon" in src and "log_kpd_event" not in src.split("struct qpnp_pon", 1)[1].split("};", 1)[0]:
-              src = src.replace(
-                  "if (pon->log_kpd_event && (cfg->pon_type == PON_KPDPWR))",
-                  "if (0 && (cfg->pon_type == PON_KPDPWR))",
-              )
-              src = src.replace("if (pon->log_kpd_event) {", "if (0) {")
-              src = src.replace(
-                  "\tpon->log_kpd_event = of_property_read_bool(dev->of_node,\n\t\t\t\"qcom,log-kpd-event\");",
-                  "\t/* log_kpd_event not present in struct qpnp_pon */",
-              )
-              pon_c.write_text(src)
-              print("Patched log_kpd_event in drivers/input/misc/qpnp-power-on.c")
+          src = re.sub(r"pon->log_kpd_event\s*=\s*of_property_read_bool\([^;]*\);\s*", "", src)
+          src = src.replace("if (pon->log_kpd_event && (cfg->pon_type == PON_KPDPWR))", "if (0 && (cfg->pon_type == PON_KPDPWR))")
+          src = src.replace("if (pon->log_kpd_event) {", "if (0) {")
+          pon_c.write_text(src)
 
           nwp_c = Path("net/oplus_nwpower/oplus_nwpower.c")
           if nwp_c.exists():
               nwp = nwp_c.read_text()
-              if "static inline int get_cached_platform_id" not in nwp:
-                  stub = "\nstatic inline int get_cached_platform_id(void) { return 0; }\n"
-                  anchor = "int platform_id = get_cached_platform_id();"
-                  if anchor in nwp:
-                      nwp = nwp.replace(anchor, stub + "\n" + anchor, 1)
-                      nwp_c.write_text(nwp)
-                      print("Added fallback get_cached_platform_id in net/oplus_nwpower/oplus_nwpower.c")
+              nwp = re.sub(r"\n?static inline int get_cached_platform_id\(void\)\s*\{\s*return 0;\s*\}\s*\n?", "\n", nwp)
+              if "int get_cached_platform_id(void);" not in nwp:
+                  nwp = "int get_cached_platform_id(void);\n" + nwp
+              nwp_c.write_text(nwp)
           PY
 
       - name: Configure and build kernel
@@ -275,6 +242,31 @@ jobs:
 
           test -f android-kernel/out/arch/arm64/boot/Image
           cp android-kernel/out/arch/arm64/boot/Image anykernel3/Image
+
+          cat <<'EOF' > anykernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=KSUNext-SUSFS-lemonades by Builder
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=lemonades
+          device.name2=OnePlus9R
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
 
           rm -rf anykernel3/.git
           cd anykernel3
